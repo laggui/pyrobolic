@@ -1,0 +1,20 @@
+[package]
+name = "pyrobolic"
+version = "0.1.0"
+edition = "2024"
+description = "Measure Burn training startup and throughput across Git revisions"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.6", features = ["derive"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+rustix = { version = "1", features = ["fs", "process", "event"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+toml = "1"
+uuid = { version = "1", features = ["v4"] }
