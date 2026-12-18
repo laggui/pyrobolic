@@ -1,0 +1,30 @@
+[package]
+name = "pyrobolic-workloads"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+cuda = ["burn/cuda"]
+vulkan = ["burn/vulkan"]
+
+[dependencies]
+burn = { workspace = true, features = ["default", "train", "vision", "metrics", "fusion", "flex", "optim", "sqlite", "autotune", "std", "tui"] }
+rand = { workspace = true, features = ["std_rng"] }
+serde = { workspace = true, features = ["std", "derive"] }
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig", "http"] }
+
+[[bin]]
+name = "guide"
+path = "guide/main.rs"
+
+[[bin]]
+name = "mnist"
+path = "mnist/main.rs"
+
+[[bin]]
+name = "ag-news"
+path = "ag-news/main.rs"

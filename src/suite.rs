@@ -5,7 +5,7 @@ use crate::{
     files,
     host::{self, Status},
     model::{
-        Backend, Build, Environment, Example, Job, Observation, Pair, TrainingCase, TrainingRun,
+        Backend, Build, CaseId, Environment, Job, Observation, Pair, TrainingCase, TrainingRun,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -18,10 +18,10 @@ use std::{
 };
 
 #[derive(Args)]
-struct Selection {
-    /// Restrict the suite to one or more examples.
-    #[arg(long, value_enum)]
-    pub example: Vec<Example>,
+pub struct Selection {
+    /// Restrict the suite to one or more named training cases.
+    #[arg(long, value_enum, visible_alias = "workload")]
+    pub example: Vec<CaseId>,
     /// Identifier for the preloaded dataset snapshot.
     #[arg(long)]
     pub dataset: String,
@@ -31,9 +31,14 @@ struct Selection {
 }
 
 impl Selection {
-    fn examples(&self) -> Result<&[Example]> {
+    pub fn cases<'a>(&'a self, available: &'a [CaseId]) -> Result<&'a [CaseId]> {
         ensure!(!self.dataset.trim().is_empty(), "empty dataset identifier");
         for (i, example) in self.example.iter().enumerate() {
+            ensure!(
+                available.contains(example),
+                "unsupported case {}",
+                example.name()
+            );
             ensure!(
                 !self.example[..i].contains(example),
                 "duplicate example {}",
@@ -41,7 +46,7 @@ impl Selection {
             );
         }
         Ok(if self.example.is_empty() {
-            &Example::ALL
+            available
         } else {
             &self.example
         })
@@ -90,17 +95,17 @@ pub struct Replay {
     recorded_at: DateTime<Utc>,
 }
 
-struct Live<'a> {
+pub struct Live<'a> {
+    pub plan: Option<&'a crate::build::Plan>,
     pub binaries: &'a Path,
     pub dataset: &'a Path,
     pub pci_id: &'a str,
 }
 
-struct Suite<'a> {
+pub struct Suite<'a> {
     pub backend: Backend,
     pub environment: Environment,
     pub logs: PathBuf,
-    pub labels: Pair<&'a str>,
     pub runs: NonZeroUsize,
     pub live: Option<Live<'a>>,
 }
@@ -109,58 +114,44 @@ impl Run {
     pub fn run(&self) -> Result<()> {
         let dir = self.builds.canonicalize()?;
         let manifest: Manifest = files::read(&dir.join("manifest.json"))?;
-        let examples = self.selection.examples()?;
+        let available = manifest.plan.suite.cases();
+        let examples = self.selection.cases(&available)?;
         manifest.verify(&dir, examples)?;
-        let rust = manifest
-            .rustc
-            .split_whitespace()
-            .nth(1)
-            .context("invalid rustc version")?;
         let out = &self.selection.out;
         files::new_dir(out)?;
-        let before = Status::sample(out)?;
-        files::write(&out.join("host-before.json"), &before)?;
+        let before = Status::start(out)?;
         files::write(&out.join("manifest.json"), &manifest)?;
-        if before.load_1m >= before.logical_cpus as f64 {
-            eprintln!("Warning: high host load may distort timing. See host-before.json.");
-        }
         let gpu = &before.gpu;
         let suite = Suite {
             backend: manifest.plan.backend,
-            environment: Environment {
-                hardware_id: host::hardware_id(&gpu.name),
-                driver: gpu.driver_version.clone(),
-                toolchain: format!("rust-{rust}"),
-                precision: "f32-default",
-                dataset: self.selection.dataset.clone(),
-            },
+            environment: before.environment(&manifest.rustc, &self.selection.dataset)?,
             logs: out.canonicalize()?.join("logs"),
-            labels: Pair {
-                baseline: "baseline",
-                candidate: "candidate",
-            },
             runs: self.runs,
             live: Some(Live {
+                plan: Some(&manifest.plan),
                 binaries: &dir,
                 dataset: &self.data_dir,
                 pci_id: &gpu.pci_id,
             }),
         };
-        let pair = suite.measure(&manifest.plan.builds, examples, self.candidate_first)?;
+        let pair = suite.measure(
+            &manifest.plan.builds,
+            examples,
+            self.candidate_first,
+            Pair {
+                baseline: "baseline",
+                candidate: "candidate",
+            },
+        )?;
         let recorded_at = Utc::now();
-        let after = Status::sample(out)?;
-        files::write(&out.join("host-after.json"), &after)?;
-        ensure!(
-            gpu.uuid == after.gpu.uuid && gpu.driver_version == after.gpu.driver_version,
-            "host GPU or driver changed during collection"
-        );
+        before.finish(out)?;
         save(out, pair, recorded_at)
     }
 }
 
 impl Replay {
     pub fn replay(&self) -> Result<()> {
-        let examples = self.selection.examples()?;
+        let examples = self.selection.cases(&CaseId::ALL)?;
         ensure!(
             self.baseline_label != self.candidate_label,
             "expected distinct log labels"
@@ -172,7 +163,7 @@ impl Replay {
             );
         }
         let suite = Suite {
-            backend: self.revisions.backend,
+            backend: self.revisions.target.backend,
             environment: Environment {
                 hardware_id: self.hardware.clone(),
                 driver: self.driver.clone(),
@@ -183,13 +174,17 @@ impl Replay {
             logs: self.logs.clone(),
             runs: self.runs,
             live: None,
-            labels: Pair {
+        };
+        let builds = self.revisions.resolve()?;
+        let pair = suite.measure(
+            &builds,
+            examples,
+            false,
+            Pair {
                 baseline: &self.baseline_label,
                 candidate: &self.candidate_label,
             },
-        };
-        let builds = self.revisions.resolve()?;
-        let pair = suite.measure(&builds, examples, false)?;
+        )?;
         files::new_dir(&self.selection.out)?;
         save(&self.selection.out, pair, self.recorded_at)
     }
@@ -206,8 +201,9 @@ impl Suite<'_> {
     fn measure<'a>(
         &'a self,
         builds: &'a Pair<Build>,
-        examples: &[Example],
+        examples: &[CaseId],
         candidate_first: bool,
+        labels: Pair<&str>,
     ) -> Result<Pair<TrainingRun<'a>>> {
         let env = &self.environment;
         ensure!(
@@ -231,8 +227,8 @@ impl Suite<'_> {
         let mut states = HashSet::new();
         for (index, &example) in examples.iter().enumerate() {
             let mut sides = [
-                ("baseline", self.labels.baseline, &mut pair.baseline),
-                ("candidate", self.labels.candidate, &mut pair.candidate),
+                ("baseline", labels.baseline, &mut pair.baseline),
+                ("candidate", labels.candidate, &mut pair.candidate),
             ];
             if self.live.is_some() && (candidate_first != (index % 2 == 1)) {
                 sides.reverse();
@@ -257,7 +253,7 @@ impl Suite<'_> {
         Ok(pair)
     }
 
-    fn case(&self, example: Example, label: &str) -> Result<TrainingCase> {
+    pub fn case(&self, example: CaseId, label: &str) -> Result<TrainingCase> {
         let protocol = example.protocol();
         let backend = self.backend;
         let prefix = format!("{backend}-{}-{label}", example.name());
@@ -265,7 +261,11 @@ impl Suite<'_> {
             .live
             .as_ref()
             .map(|live| {
-                Collector::new(live.binaries.join(label).join(example.name()), live.dataset)
+                Collector::new(
+                    live.binaries.join(label).join(example.name()),
+                    live.dataset,
+                    live.plan.map(|p| p.source(example)).unwrap_or_default(),
+                )
             })
             .transpose()?;
         let window = |phase: &str, repeat: usize, batches: usize| -> Result<Observation> {
@@ -301,14 +301,22 @@ impl Suite<'_> {
             Ok(row)
         };
         let cold = window("cold", 1, protocol.startup_batches)?;
-        let restart = window("warm", 1, protocol.startup_batches)?.window;
+        let warm = |phase, repeat, batches| {
+            let row = window(phase, repeat, batches)?;
+            ensure!(
+                row.source == cold.source,
+                "different workload sources for {prefix}"
+            );
+            Ok::<_, anyhow::Error>(row.window)
+        };
+        let restart = warm("warm", 1, protocol.startup_batches)?;
         ensure!(
             restart.state == cold.window.state,
             "restart did not reuse cold cache for {prefix}"
         );
         let mut sustained = Vec::new();
         for repeat in 1..=self.runs.get() {
-            let run = window("long", repeat, protocol.measured_batches)?.window;
+            let run = warm("long", repeat, protocol.measured_batches)?;
             ensure!(
                 run.state == cold.window.state,
                 "sustained run did not reuse cold cache for {prefix}"
@@ -320,6 +328,7 @@ impl Suite<'_> {
             example,
             protocol,
             tuning_families: cold.tuning_families(),
+            source: cold.source,
             cold: cold.window,
             restart,
             sustained,

@@ -26,13 +26,13 @@ impl fmt::Display for Backend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Example {
+pub enum CaseId {
     Guide,
     Mnist,
     AgNews,
 }
 
-impl Example {
+impl CaseId {
     pub const ALL: [Self; 3] = [Self::Guide, Self::Mnist, Self::AgNews];
 
     pub fn name(self) -> &'static str {
@@ -104,10 +104,48 @@ pub struct TrainingRun<'a> {
     pub cases: Vec<TrainingCase>,
 }
 
+/// Origin of the training program, independent of the Burn revision under test.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Source {
+    #[default]
+    BurnExample,
+    Workload {
+        version: u32,
+        source_hash: String,
+    },
+}
+
+impl Source {
+    fn schema_version(&self) -> u8 {
+        match self {
+            Self::BurnExample => 1,
+            Self::Workload { .. } => 2,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Workload {
+            version,
+            source_hash,
+        } = self
+        {
+            ensure!(
+                *version > 0
+                    && source_hash.len() == 64
+                    && source_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid workload identity"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 pub struct TrainingCase {
+    pub source: Source,
     pub backend: Backend,
-    pub example: Example,
+    pub example: CaseId,
     #[serde(flatten)]
     pub protocol: Protocol,
     pub tuning_families: Option<BTreeSet<String>>,
@@ -131,8 +169,9 @@ pub struct Job<'a> {
 
 #[derive(Serialize)]
 pub struct PairedCase<'a> {
+    pub source: &'a Source,
     pub backend: Backend,
-    pub example: Example,
+    pub example: CaseId,
     #[serde(flatten)]
     pub protocol: Protocol,
     pub warmup_batches: usize,
@@ -157,6 +196,11 @@ impl<'a> Job<'a> {
         let before = &pair.baseline;
         let after = &pair.candidate;
         ensure!(before.cases.len() == after.cases.len(), "incomplete suite");
+        let first = before
+            .cases
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("empty suite"))?;
+        let schema_version = first.source.schema_version();
         let mut cases = Vec::with_capacity(before.cases.len());
         for (base, next) in before.cases.iter().zip(&after.cases) {
             ensure!(
@@ -165,7 +209,18 @@ impl<'a> Job<'a> {
                     && base.sustained.len() == next.sustained.len(),
                 "mismatched workloads"
             );
+            ensure!(
+                base.source == next.source,
+                "different workload sources for {}",
+                base.example.name()
+            );
+            ensure!(
+                base.source.schema_version() == schema_version,
+                "cannot mix controlled workloads and example QA in a job"
+            );
+            base.source.validate()?;
             cases.push(PairedCase {
+                source: &base.source,
                 backend: base.backend,
                 example: base.example,
                 protocol: base.protocol,
@@ -177,7 +232,7 @@ impl<'a> Job<'a> {
             });
         }
         Ok(Self {
-            schema_version: 1,
+            schema_version,
             recorded_at,
             environment: before.environment,
             baseline: before.build,
@@ -188,7 +243,7 @@ impl<'a> Job<'a> {
 }
 
 impl TrainingCase {
-    fn measurement(&self) -> Result<Measurement<'_>> {
+    pub fn measurement(&self) -> Result<Measurement<'_>> {
         let samples_per_s: Vec<_> = self.sustained.iter().map(Window::rate_per_s).collect();
         ensure!(
             samples_per_s.iter().all(|x| x.is_finite() && *x > 0.),
@@ -278,9 +333,11 @@ pub type Cache = BTreeMap<String, u32>;
 /// Additional evidence retained in the local logs, outside the exported job.
 #[derive(Serialize, Deserialize)]
 pub struct Observation {
+    #[serde(default)]
+    pub source: Source,
     pub tag: String,
     pub runtime: Backend,
-    pub name: Example,
+    pub name: CaseId,
     pub phase: String,
     pub cache: Cache,
     #[serde(flatten)]
@@ -325,9 +382,10 @@ mod tests {
     #[test]
     fn median_excludes_warmup_and_averages_middle_rates() {
         let mut case = TrainingCase {
+            source: Source::BurnExample,
             backend: Backend::Vulkan,
-            example: Example::Guide,
-            protocol: Example::Guide.protocol(),
+            example: CaseId::Guide,
+            protocol: CaseId::Guide.protocol(),
             tuning_families: None,
             cold: measurement(1.),
             restart: measurement(1.),
@@ -348,7 +406,7 @@ mod tests {
 
     #[test]
     fn replay_checks_batch_counts_and_monotonic_time() {
-        let protocol = Example::Guide.protocol();
+        let protocol = CaseId::Guide.protocol();
         let mut row = measurement(0.25);
         row.validate(180, protocol).unwrap();
         row.points[4].1 += 1;

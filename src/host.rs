@@ -1,7 +1,7 @@
 //! Host observations and evidence of the actual device selected by CubeCL.
 use crate::{
     files,
-    model::{Backend, Cache},
+    model::{Backend, Cache, Environment},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -33,6 +33,39 @@ pub struct Gpu {
 }
 
 impl Status {
+    pub fn start(out: &Path) -> Result<Self> {
+        let before = Self::sample(out)?;
+        files::write(&out.join("host-before.json"), &before)?;
+        if before.load_1m >= before.logical_cpus as f64 {
+            eprintln!("Warning: high host load may distort timing. See host-before.json.");
+        }
+        Ok(before)
+    }
+
+    pub fn environment(&self, rustc: &str, dataset: &str) -> Result<Environment> {
+        let version = rustc
+            .split_whitespace()
+            .nth(1)
+            .context("invalid rustc version")?;
+        Ok(Environment {
+            hardware_id: hardware_id(&self.gpu.name),
+            driver: self.gpu.driver_version.clone(),
+            toolchain: format!("rust-{version}"),
+            precision: "f32-default",
+            dataset: dataset.to_owned(),
+        })
+    }
+
+    pub fn finish(&self, out: &Path) -> Result<()> {
+        let after = Self::sample(out)?;
+        files::write(&out.join("host-after.json"), &after)?;
+        ensure!(
+            self.gpu.uuid == after.gpu.uuid && self.gpu.driver_version == after.gpu.driver_version,
+            "GPU or driver changed during collection"
+        );
+        Ok(())
+    }
+
     pub fn sample(dir: &Path) -> Result<Self> {
         let stats = rustix::fs::statvfs(dir)?;
         let free = stats.f_bavail as f64 * stats.f_frsize as f64 / (1u64 << 30) as f64;

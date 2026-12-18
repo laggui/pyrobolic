@@ -19,6 +19,7 @@ pub struct Launch<'a> {
     pub dir: &'a Path,
     pub artifacts: &'a Path,
     pub state: &'a str,
+    pub controlled: bool,
     pub batches: usize,
     pub batch_size: usize,
     pub timeout: Duration,
@@ -92,7 +93,7 @@ impl Launch<'_> {
                 let time = start.elapsed().as_secs_f64();
                 write!(log, "{time:.6} ")?;
                 log.write_all(&line)?;
-                if let Some(count) = progress(&line)
+                if let Some(count) = progress(&line, self.controlled)
                     && count != points.len() * self.batch_size
                 {
                     ensure!(
@@ -125,8 +126,15 @@ impl Launch<'_> {
     }
 }
 
-fn progress(line: &[u8]) -> Option<usize> {
+fn progress(line: &[u8], controlled: bool) -> Option<usize> {
     let text = std::str::from_utf8(line).ok()?;
+    if controlled {
+        return text
+            .strip_prefix("pyrobolic-items ")?
+            .trim_end()
+            .parse()
+            .ok();
+    }
     let rest = text.strip_prefix("items: ").or_else(|| {
         text.split_once("split: Progress { items_processed: ")
             .map(|(_, rest)| rest)
@@ -185,6 +193,7 @@ mod tests {
             dir: dir.path(),
             artifacts: Path::new("target/guide"),
             state: "isolated",
+            controlled: false,
             batches: 60,
             batch_size: 64,
             timeout: Duration::from_millis(100),

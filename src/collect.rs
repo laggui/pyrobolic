@@ -1,7 +1,7 @@
 //! Each workload/build pair owns one cache shared by all its process launches.
 use crate::{
     files,
-    model::{Backend, Cache, Example, Observation},
+    model::{Backend, Cache, CaseId, Observation, Source},
     process::Launch,
 };
 use anyhow::{Context, Result};
@@ -19,10 +19,11 @@ pub struct Collector {
     binary: PathBuf,
     cache: TempDir,
     state: String,
+    source: Source,
 }
 
 impl Collector {
-    pub fn new(binary: PathBuf, dataset: &Path) -> Result<Self> {
+    pub fn new(binary: PathBuf, dataset: &Path, source: Source) -> Result<Self> {
         let cache = tempfile::Builder::new().prefix("pyrobolic-").tempdir()?;
         for dir in ["gl", "cuda"] {
             std::fs::create_dir(cache.path().join(dir))?;
@@ -30,6 +31,7 @@ impl Collector {
         symlink(dataset.canonicalize()?, cache.path().join("burn-dataset"))?;
         Ok(Self {
             binary,
+            source,
             cache,
             state: Uuid::new_v4().simple().to_string(),
         })
@@ -39,13 +41,13 @@ impl Collector {
         &self,
         dir: &Path,
         backend: Backend,
-        name: Example,
+        name: CaseId,
         phase: &str,
         batches: usize,
     ) -> Result<Observation> {
         files::new_dir(dir)?;
         let artifacts = match name {
-            Example::Guide => "target/guide",
+            CaseId::Guide => "target/guide",
             _ => "artifacts",
         };
         let launch = Launch {
@@ -53,12 +55,14 @@ impl Collector {
             artifacts: Path::new(artifacts),
             state: &self.state,
             batches,
+            controlled: matches!(self.source, Source::Workload { .. }),
             batch_size: name.protocol().batch_size,
             timeout: Duration::from_secs(300),
         };
         eprintln!("Measuring {}", dir.display());
         let window = launch.train(self.command(backend)?)?;
         let row = Observation {
+            source: self.source.clone(),
             tag: dir
                 .file_name()
                 .context("missing window name")?

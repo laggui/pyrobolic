@@ -1,4 +1,4 @@
-//! Paired release QA for Burn training examples.
+//! Reproducible training benchmarks and example QA for Burn.
 mod build;
 mod collect;
 mod files;
@@ -6,6 +6,8 @@ mod host;
 mod model;
 mod process;
 mod suite;
+mod workflows;
+mod workloads;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -20,32 +22,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Run a release QA workflow on a single Burn revision.
+    #[command(subcommand)]
+    Workflow(workflows::Workflow),
     /// Show host load, available storage and NVIDIA GPU activity.
     Status,
-    /// Resolve revisions and check example layouts without building.
-    Plan(build::Revisions),
+    /// Resolve revisions and inspect the selected suite without building.
+    Plan(build::BuildArgs),
     /// Compile a pair of immutable Burn snapshots with their locked dependencies.
     Build {
         #[command(flatten)]
-        revisions: build::Revisions,
+        args: build::BuildArgs,
         #[arg(long)]
         out: PathBuf,
     },
-    /// Launch the staged examples on this host.
+    /// Launch the staged suite on this host.
     Run(suite::Run),
-    /// Reconstruct a job from saved window logs without launching any examples.
+    /// Reconstruct a job from saved window logs without running training.
     Replay(suite::Replay),
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Action::Workflow(workflows::Workflow::Examples(args)) => args.run()?,
         Action::Status => println!(
             "{}",
             serde_json::to_string_pretty(&host::Status::sample(Path::new("."))?)?
         ),
-        Action::Plan(args) => println!("{}", serde_json::to_string_pretty(&args.plan()?)?),
-        Action::Build { revisions, out } => {
-            println!("{}", serde_json::to_string_pretty(&revisions.stage(&out)?)?)
+        Action::Plan(args) => println!(
+            "{}",
+            serde_json::to_string_pretty(&args.revisions.plan(args.suite)?)?
+        ),
+        Action::Build { args, out } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&args.revisions.stage(&out, args.suite)?)?
+            )
         }
         Action::Run(args) => args.run()?,
         Action::Replay(args) => args.replay()?,

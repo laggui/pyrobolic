@@ -137,3 +137,238 @@ fn stale_binary_fails_before_creating_output() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("binary changed"));
     assert!(!dir.path().join("results").exists());
 }
+
+fn repository(root: &Path) {
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(
+        root.join("Cargo.lock"),
+        r#"
+[[package]]
+name = "cubecl"
+version = "1"
+source = "registry+test"
+[[package]]
+name = "cubek"
+version = "1"
+source = "registry+test"
+[[package]]
+name = "rand"
+version = "0.10.3"
+source = "registry+test"
+"#,
+    )
+    .unwrap();
+    git(&["add", "Cargo.lock"]);
+    git(&["commit", "-qm", "test: prepare a tree without examples"]);
+    let file = root.join("examples/guide/src/bin/train.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "Device::wgpu(Default::default())").unwrap();
+    git(&["add", "examples"]);
+    git(&["commit", "-qm", "test: introduce the guide example"]);
+    script(&root.join("rustc"), "#!/bin/sh\necho rustc 1.100.0");
+    script(
+        &root.join("cargo"),
+        r#"#!/bin/sh
+set -eu
+test "$1 $2 $3" = "build --release --locked"
+mkdir -p target/release
+if test -d examples/pyrobolic-workloads; then
+    grep -q 'pyrobolic-workloads' Cargo.lock
+    for name in guide mnist ag-news; do
+        test -f "examples/pyrobolic-workloads/$name/main.rs"
+        cp "$FIXTURE/controlled" "target/release/$name"
+    done
+else
+    grep -q 'Device::cuda' examples/guide/src/bin/train.rs
+    cp "$FIXTURE/baseline/guide" target/release/train
+fi
+"#,
+    );
+    script(
+        &root.join("controlled"),
+        &GUIDE
+            .replace("items: $((64*i))/60000", "pyrobolic-items $((64*i))")
+            .replace(
+                "split: Progress { items_processed: $((64*i)), items_total: 60000 }",
+                "pyrobolic-items $((64*i))",
+            ),
+    );
+}
+
+fn cli(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_pyrobolic"))
+        .current_dir(root)
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("FIXTURE", root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn controlled_sources_survive_upstream_example_changes_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _ = fixture(root);
+    repository(root);
+    let staged = cli(
+        root,
+        &[
+            "build",
+            "--repo",
+            ".",
+            "--baseline",
+            "HEAD~",
+            "--candidate",
+            "HEAD",
+            "--backend",
+            "cuda",
+            "--out",
+            "staged",
+        ],
+    );
+    assert!(staged.status.success(), "{staged:?}");
+    let manifest: Value = serde_json::from_slice(&staged.stdout).unwrap();
+    let source = &manifest["workloads"]["guide"];
+    assert_eq!(source["kind"], "workload");
+    assert_eq!(source["source_hash"].as_str().unwrap().len(), 64);
+    assert_ne!(
+        source["source_hash"],
+        manifest["workloads"]["mnist"]["source_hash"]
+    );
+    let measured = cli(
+        root,
+        &[
+            "run",
+            "--builds",
+            "staged",
+            "--out",
+            "measured",
+            "--dataset",
+            "test",
+            "--data-dir",
+            ".",
+            "--workload",
+            "guide",
+            "--runs",
+            "1",
+        ],
+    );
+    assert!(measured.status.success(), "{measured:?}");
+    let job = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(root.join(name).join("job.json")).unwrap()).unwrap()
+    };
+    let original = job("measured");
+    assert_eq!(original["schema_version"], 2);
+    assert_eq!(original["cases"][0]["source"], *source);
+    let replay = |out: &str| {
+        cli(
+            root,
+            &[
+                "replay",
+                "--repo",
+                ".",
+                "--baseline",
+                "HEAD~",
+                "--candidate",
+                "HEAD",
+                "--backend",
+                "cuda",
+                "--logs",
+                "measured/logs",
+                "--dataset",
+                "test",
+                "--hardware",
+                "1x-nvidia-rtx-4050-laptop",
+                "--driver",
+                "580",
+                "--toolchain",
+                "rust-1.100.0",
+                "--recorded-at",
+                original["recorded_at"].as_str().unwrap(),
+                "--example",
+                "guide",
+                "--out",
+                out,
+            ],
+        )
+    };
+    let result = replay("copy");
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(job("copy"), original);
+    let path = root.join("measured/logs/cuda-guide-candidate-warm/result.json");
+    let mut warm: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    warm["source"]["version"] = json!(2);
+    fs::write(path, warm.to_string()).unwrap();
+    assert!(!replay("invalid").status.success());
+    assert!(!root.join("invalid/job.json").exists());
+}
+
+#[test]
+fn example_workflow_checks_one_revision_and_records_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _ = fixture(root);
+    repository(root);
+    let run = |out: &str| {
+        cli(
+            root,
+            &[
+                "workflow",
+                "examples",
+                "--repo",
+                ".",
+                "--revision",
+                "HEAD",
+                "--backend",
+                "cuda",
+                "--example",
+                "guide",
+                "--out",
+                out,
+                "--dataset",
+                "test",
+                "--data-dir",
+                ".",
+            ],
+        )
+    };
+    let result = run("ok");
+    assert!(result.status.success(), "{result:?}");
+    let report = |out: &str| -> Value {
+        serde_json::from_slice(&fs::read(root.join(out).join("qa.json")).unwrap()).unwrap()
+    };
+    let success = report("ok");
+    assert_eq!(success["results"][0]["status"], "passed");
+    assert_eq!(success["results"][0]["warm_tunes"], 0);
+    assert!(!root.join("ok/job.json").exists());
+    script(&root.join("baseline/guide"), "#!/bin/sh\nexit 2");
+    assert!(!run("bad").status.success());
+    assert_eq!(report("bad")["results"][0]["status"], "failed");
+    script(&root.join("cargo"), "#!/bin/sh\nexit 1");
+    assert!(!run("compile").status.success());
+    assert!(
+        report("compile")["error"]
+            .as_str()
+            .unwrap()
+            .contains("building")
+    );
+}
