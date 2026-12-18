@@ -1,5 +1,6 @@
 //! Measurement protocol shared by the runner, archived results and the JSON export.
 use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -115,6 +116,103 @@ pub struct TrainingCase {
     pub sustained: Vec<Window>,
 }
 
+const WARMUP_BATCHES: usize = 10;
+
+/// Only the paired summary is shared. Individual runs and observation logs stay local.
+#[derive(Serialize)]
+pub struct Job<'a> {
+    pub schema_version: u8,
+    pub recorded_at: DateTime<Utc>,
+    pub environment: &'a Environment,
+    pub baseline: &'a Build,
+    pub candidate: &'a Build,
+    pub cases: Vec<PairedCase<'a>>,
+}
+
+#[derive(Serialize)]
+pub struct PairedCase<'a> {
+    pub backend: Backend,
+    pub example: Example,
+    #[serde(flatten)]
+    pub protocol: Protocol,
+    pub warmup_batches: usize,
+    #[serde(flatten)]
+    pub measurements: Pair<Measurement<'a>>,
+}
+
+#[derive(Serialize)]
+pub struct Measurement<'a> {
+    pub cache_id: &'a str,
+    pub cold_s: f64,
+    pub restart_s: f64,
+    pub samples_per_s: Vec<f64>,
+    pub cold_tunes: usize,
+    pub warm_tunes: usize,
+    pub tuning_families: Option<&'a BTreeSet<String>>,
+}
+
+impl<'a> Job<'a> {
+    /// The suite collects both sides in the same workload order, even when it alternates launches.
+    pub fn from_runs(pair: &'a Pair<TrainingRun<'_>>, recorded_at: DateTime<Utc>) -> Result<Self> {
+        let before = &pair.baseline;
+        let after = &pair.candidate;
+        ensure!(before.cases.len() == after.cases.len(), "incomplete suite");
+        let mut cases = Vec::with_capacity(before.cases.len());
+        for (base, next) in before.cases.iter().zip(&after.cases) {
+            ensure!(
+                base.example == next.example
+                    && base.backend == next.backend
+                    && base.sustained.len() == next.sustained.len(),
+                "mismatched workloads"
+            );
+            cases.push(PairedCase {
+                backend: base.backend,
+                example: base.example,
+                protocol: base.protocol,
+                warmup_batches: WARMUP_BATCHES,
+                measurements: Pair {
+                    baseline: base.measurement()?,
+                    candidate: next.measurement()?,
+                },
+            });
+        }
+        Ok(Self {
+            schema_version: 1,
+            recorded_at,
+            environment: before.environment,
+            baseline: before.build,
+            candidate: after.build,
+            cases,
+        })
+    }
+}
+
+impl TrainingCase {
+    fn measurement(&self) -> Result<Measurement<'_>> {
+        let samples_per_s: Vec<_> = self.sustained.iter().map(Window::rate_per_s).collect();
+        ensure!(
+            samples_per_s.iter().all(|x| x.is_finite() && *x > 0.),
+            "invalid throughput"
+        );
+        let warm_tunes = self
+            .sustained
+            .iter()
+            .try_fold(self.restart.tuning, |total, run| {
+                total.checked_add(run.tuning)
+            })
+            .ok_or_else(|| anyhow::anyhow!("tuning count overflow"))?;
+        Ok(Measurement {
+            cache_id: &self.cold.state,
+            cold_s: self.cold.points[0].0,
+            restart_s: self.restart.points[0].0,
+            samples_per_s,
+            cold_tunes: self.cold.tuning,
+            warm_tunes,
+            tuning_families: self.tuning_families.as_ref(),
+        })
+    }
+}
+
 impl TrainingCase {
     /// Called with a nonempty set of validated sustained windows.
     pub fn median_per_s(&self) -> f64 {
@@ -167,9 +265,9 @@ impl Window {
 }
 
 impl Window {
-    /// A sustained window covers more than ten batches. Batch 10 ends warmup.
+    /// A validated sustained window extends past the warmup boundary.
     fn rate_per_s(&self) -> f64 {
-        let (start, first) = self.points[9];
+        let (start, first) = self.points[WARMUP_BATCHES - 1];
         let (end, last) = self.points[self.points.len() - 1];
         (last - first) as f64 / (end - start)
     }
@@ -226,7 +324,7 @@ mod tests {
 
     #[test]
     fn median_excludes_warmup_and_averages_middle_rates() {
-        let case = TrainingCase {
+        let mut case = TrainingCase {
             backend: Backend::Vulkan,
             example: Example::Guide,
             protocol: Example::Guide.protocol(),
@@ -241,6 +339,11 @@ mod tests {
             ],
         };
         assert_eq!(case.median_per_s(), 192.);
+        case.restart.tuning = 1;
+        case.sustained[2].tuning = 3;
+        let summary = case.measurement().unwrap();
+        assert_eq!(summary.samples_per_s, [512., 128., 64., 256.]);
+        assert_eq!(summary.warm_tunes, 4);
     }
 
     #[test]

@@ -1,8 +1,7 @@
 # Pyrobolic
 
 Measure the startup and training performance of real Burn examples across two Git revisions.
-Pyrobolic builds, runs and records the examples. Hyperbolic can import the resulting files
-to compare measurements, track history and plan follow-up experiments.
+Pyrobolic builds and runs the examples and exports a compact file for comparing measurements across builds.
 
 ## Build the CLI
 
@@ -80,20 +79,27 @@ or ambiguous device evidence fails collection. Expect up to one loss entry still
 flight at shutdown. Per-window logs keep timestamped progress, tuning lines and cache
 namespace counts. Large raw experiment logs are discarded after extracting tuning lines.
 
-## Results and Hyperbolic
+## Results
 
-A completed job writes `baseline.json`, `candidate.json` and a timestamped `job.json`.
-The host snapshots include the GPU UUID and stay separate from these results.
-Keep the run directory for investigation. Pyrobolic never uploads measurements.
+Share `job.json` for comparisons. Both `run` and `replay` write the same versioned format.
+Each job records `schema_version` (currently `1`), `recorded_at`, the shared `environment`,
+the `baseline` and `candidate` build revisions, and a list of `cases`.
 
-To inspect a job locally, copy `job.json` under a unique name in Hyperbolic's
-`data/burn/` and reload **Burn → Workloads**. Alternatively, with the Burn QA version
-of Hyperbolic, validate and record the separate artifacts using its CLI.
+Each case records the example, backend, unit, batch size, startup and measured batch counts,
+and `warmup_batches`. It pairs two measurements under `baseline` and `candidate`.
 
-```sh
-hyp burn-qa --data /path/to/hyperbolic/data --record vulkan-01 \
-  --baseline results/vulkan-01/baseline.json --candidate results/vulkan-01/candidate.json
-```
+| Field | Meaning |
+|---|---|
+| `cache_id` | Cache identity shared by this side's windows |
+| `cold_s`, `restart_s` | Seconds to the first batch with fresh and reused caches |
+| `samples_per_s` | One post-warmup throughput rate per repeat, in launch order |
+| `cold_tunes`, `warm_tunes` | Tuning events on the first launch and across all subsequent launches |
+| `tuning_families` | Cold cache namespaces when available, otherwise `null` |
+
+Keep `baseline.json`, `candidate.json` and the log directory locally for diagnosis and replay.
+The two run files contain all batch observations, exits and loss checks. Older consumers that
+read these fields from `job.json` can read the corresponding run file directly.
+Host snapshots contain the GPU UUID and stay separate. Pyrobolic never uploads measurements.
 
 ## Replay and tests
 

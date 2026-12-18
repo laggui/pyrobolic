@@ -4,12 +4,13 @@ use crate::{
     collect::Collector,
     files,
     host::{self, Status},
-    model::{Backend, Build, Environment, Example, Observation, Pair, TrainingCase, TrainingRun},
+    model::{
+        Backend, Build, Environment, Example, Job, Observation, Pair, TrainingCase, TrainingRun,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use clap::Args;
-use serde::Serialize;
 use std::{
     collections::HashSet,
     num::NonZeroUsize,
@@ -195,15 +196,10 @@ impl Replay {
 }
 
 fn save(out: &Path, pair: Pair<TrainingRun<'_>>, recorded_at: DateTime<Utc>) -> Result<()> {
-    #[derive(Serialize)]
-    struct Job<'a> {
-        pub recorded_at: DateTime<Utc>,
-        #[serde(flatten)]
-        pub pair: Pair<TrainingRun<'a>>,
-    }
+    let job = Job::from_runs(&pair, recorded_at)?;
     files::write(&out.join("baseline.json"), &pair.baseline)?;
     files::write(&out.join("candidate.json"), &pair.candidate)?;
-    files::write(&out.join("job.json"), &Job { recorded_at, pair })
+    files::write(&out.join("job.json"), &job)
 }
 
 impl Suite<'_> {

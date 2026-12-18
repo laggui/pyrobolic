@@ -89,10 +89,30 @@ fn cache_reused_only_within_a_build_and_workload() {
     let path = dir.path().join("results/job.json");
     let contents = fs::read(&path).unwrap();
     let pair: Value = serde_json::from_slice(&contents).unwrap();
-    let baseline = &pair["baseline"]["cases"][0];
-    let candidate = &pair["candidate"]["cases"][0];
-    assert_ne!(baseline["cold"]["state"], candidate["cold"]["state"]);
-    for case in [baseline, candidate] {
+    assert_eq!(pair["schema_version"], 1);
+    assert_eq!(pair["baseline"]["burn"], "before");
+    assert_eq!(pair["candidate"]["burn"], "after");
+    let workload = &pair["cases"][0];
+    assert_eq!(workload["warmup_batches"], 10);
+    assert_ne!(
+        workload["baseline"]["cache_id"],
+        workload["candidate"]["cache_id"]
+    );
+    assert!(!String::from_utf8_lossy(&contents).contains("points"));
+    for side in ["baseline", "candidate"] {
+        let raw: Value = serde_json::from_slice(
+            &fs::read(dir.path().join(format!("results/{side}.json"))).unwrap(),
+        )
+        .unwrap();
+        let case = &raw["cases"][0];
+        let summary = &workload[side];
+        assert_eq!(summary["cache_id"], case["cold"]["state"]);
+        assert_eq!(summary["cold_s"], case["cold"]["points"][0][0]);
+        assert_eq!(summary["restart_s"], case["restart"]["points"][0][0]);
+        assert_eq!(summary["cold_tunes"], 1);
+        assert_eq!(summary["warm_tunes"], 0);
+        assert_eq!(summary["tuning_families"], json!(["forward"]));
+        assert_eq!(summary["samples_per_s"].as_array().unwrap().len(), 2);
         assert_eq!(case["cold"]["tuning"], 1);
         assert_eq!(case["tuning_families"], json!(["forward"]));
         let sustained = case["sustained"].as_array().unwrap();
